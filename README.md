@@ -4,9 +4,9 @@
 
 Eine fest installierte Kamera streamt rund um die Uhr zu YouTube und parallel als HLS ins lokale Netz. Das Besondere ist nicht der Stream, sondern die Kette darum: Erkennt ein Skript, dass der Stream gestorben ist — und belebt ihn sich selbst wieder. Ohne Mensch. Auch nachts um drei.
 
-🚦 Live-Status der Kette: <https://roth-it-solutions.de/wettercam/camstatus.html>
-
 [![Wettercam-Livestream live](https://img.youtube.com/vi/I1roCKxXHyQ/maxresdefault.jpg)](https://www.youtube.com/live/I1roCKxXHyQ)
+
+🚦 Live-Status der Kette: <https://roth-it-solutions.de/wettercam/camstatus.html>
 
 ## Warum das Ganze?
 
