@@ -6,6 +6,8 @@ Eine fest installierte Kamera streamt rund um die Uhr zu YouTube und parallel al
 
 🚦 Live-Status der Kette: <https://roth-it-solutions.de/wettercam/camstatus.html>
 
+[![Wettercam-Livestream live](https://img.youtube.com/vi/I1roCKxXHyQ/maxresdefault.jpg)](https://www.youtube.com/live/I1roCKxXHyQ)
+
 ## Warum das Ganze?
 
 Ein 24/7-Livestream hat keine Arbeitszeit. Stirbt der Stream nachts um drei, ist er acht Stunden tot, bis jemand aufwacht. Nach der nächsten DSL-Zwangstrennung stirbt er wieder. Deshalb braucht so eine Kamera keine „Stabilität", sondern **Unabhängigkeit von menschlichem Eingreifen**: Sie muss selbst merken, wenn was hängt, und sich selbst wiederbeleben — in Minuten, nicht Stunden.
