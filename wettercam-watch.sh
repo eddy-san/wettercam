@@ -5,11 +5,31 @@
 # WICHTIG: LC_ALL=C erzwingt Punkt als Dezimaltrennzeichen. Ohne das
 # scheitert printf("%.2f") auf deutschen Locales an Werten wie "1.86".
 #
+# FIX 2026-12-09 (LEHRE VOM 08.12., STREAM TOT 13:00-20:44):
+#   Der Stream war publikumsseitig ab ~13:00 tot (Bindung Session<->
+#   Broadcast gerissen), waehrend INGEST-SENSOR (443 steht) und
+#   EMPFANGSSENSOR (Event titelaufloesbar) 7,75 Stunden lang GRUEN
+#   blieben. Die Broken pipe um 20:44 war nur die spaete Leichen-
+#   bergung, nicht die Ursache. Kein einziger Sensor schaute, ob beim
+#   ZUSCHAUER neue Segmente ankommen.
+#   NEU: SENSOR 3 - SEGMENT-FRISCHE. Bewegt sich die hoechste HLS-
+#   Segment-Nummer (/sq/<n>) des Zuschauer-Manifests zwischen zwei
+#   Zyklen nicht -> publikumsseitig tot -> Strike -> Reviver nach
+#   3 Strikes (~10-15 min bei 3-5-min-Cron). Dieser eine Messwert
+#   haette gestern um 13:05 gemeckert statt um 20:44.
+#   Zustaende: FRESH (bewegt sich), STALE (eingefroren!), BASE
+#   (Erstmessung), RESET (Event neu angelegt, kleinere Seq-Nr -> neue
+#   Baseline, kein Strike), NA (Playlist nicht holbar, z.B. geo-
+#   plantes Event noch nicht gestartet -> kein Strike; bei totalem
+#   Event greift weiterhin SENSOR 2).
+#   Nebenbei: 'fresh='-Feld in der Log-Zeile, LIVE_URL/YTDLP sind
+#   jetzt zentrale Variablen, STALE-Alert mit Seq-Nummer im Log.
+#
 # FIX 2026-12-03 (nach Forensik-Auswertung, 3 gefundene Bugs):
 #   1) INGEST-SENSOR: Verglich frisch aufgeloeste DNS-IPs von
 #      a.rtmps.youtube.com mit den ESTABLISHED-Sockets. Da die IP-
-#      Adressen per DNS-Round-Robin bei jeder Abfrage wechseln, ffmpeg
-#      aber die IP vom Prozessstart haelt, schlug der Sensor seit dem
+#      Adressen per DNS-Round-Robin bei jeder Abfrage wechseln,
+#      ffmpeg aber die IP vom Prozessstart haelt, schlug der Sensor seit dem
 #      03:30-Boot DAUERHAFT falsch an (>130 Strikes/Tag bei laufendem
 #      Stream). Neu: Wir pruefen, ob der FFmpeg-Prozess des Streams
 #      selbst eine ESTABLISHED-Verbindung mit Remote-Port 443 haelt -
@@ -59,6 +79,13 @@ LOGFILE="/var/log/wettercam_watch.log"
 CNT_FILE="/var/run/yt-dead.count"
 SERVICE="youtube-stream.service"
 
+# --- Zentrale Variablen fuer alle YT-Abfragen (seit 2026-12-09) ---
+YTDLP="/var/www/html/webcam/venv/bin/yt-dlp"
+LIVE_URL="https://www.youtube.com/@krumelmonster3781/live"
+# Zustandsspeicher der Segment-Frische: letzte bekannte /sq/<n>-Nummer.
+# /var/run liegt im tmpfs -> naechtlicher Reboot setzt sauber auf BASE.
+SEG_FILE="/var/run/yt-seq.last"
+
 # 1. Process ID & RSS-Speicher
 PID=$(pgrep -f "python.*youtube\.py" | head -1)
 if [ -n "$PID" ]; then
@@ -89,7 +116,6 @@ else
 fi
 
 # 4. USB-Reset-Counter aus dmesg (kumulativ seit Boot)
-# FIX 2026-12-05: 'dmsg' -> 'dmesg' (Tippfehler, Zaehler war immer 0)
 USB_RESETS=$(dmesg 2>/dev/null | grep -ciE "usb.*reset")
 [ -z "$USB_RESETS" ] && USB_RESETS=0
 
@@ -126,12 +152,77 @@ if [ -n "$FF_PIDS" ]; then
 fi
 
 
+# ================================================================
+# SENSOR 3 - SEGMENT-FRISCHE (NEU 2026-12-09, Lehre vom 08.12.):
+# Fragt NICHT die Sendeseite, sondern den ZUSCHAUERPFAD ab.
+#   1. yt-dlp -g loest die Live-URL zu direkten HLS-Format-URLs auf.
+#   2. curl holt die Media-Playlist (Manifest des Publikums).
+#   3. Wir ziehen die hoechste YT-Segment-Nummer (/sq/<n>) und
+#      vergleichen sie mit dem letzten Zyklus (SEG_FILE).
+# Bewegt sie sich nicht -> das Manifest friert ein -> der Zuschauer
+# sieht Schwarzbild, egal wie gesund der lokale Stack ist. Genau
+# das gestrige Szenario 13:00-20:44, gegen das Sensor 1 (443-Verbdg.
+# existiert) und Sensor 2 (Event titelaufloesbar) beide blind sind.
+# Lebenszeichen alle paar Sekunden -> bei 3-5-min-Cron bewegt sich
+# eine LIVE-Playlist garantiert zwischen zwei Zyklen.
+# ================================================================
+FRESH_STATE="NA"
+CUR_SEQ=""
+
+# Bis zu 2 Format-URLs probieren (die erste Zeile kann ein Format
+# ohne /sq/-Segmente sein, z.B. reines Audioformat).
+SEG_URLS=$("$YTDLP" -g --no-warnings "$LIVE_URL" 2>/dev/null | head -2)
+for _su in $SEG_URLS; do
+    [ -z "$_su" ] && continue
+    CUR_SEQ=$(curl -s --max-time 20 "$_su" 2>/dev/null \
+              | grep -oE '/sq/[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1)
+    [ -n "$CUR_SEQ" ] && break
+done
+
+if [ -n "$CUR_SEQ" ]; then
+    LAST_SEQ=$(cat "$SEG_FILE" 2>/dev/null)
+    if [ -z "$LAST_SEQ" ]; then
+        # Erstmessung (nach Boot / nach Script-Deploy): Baseline setzen,
+        # noch keine Aussagekraft -> kein Strike (Schonfrist).
+        FRESH_STATE="BASE"
+        echo "$CUR_SEQ" > "$SEG_FILE"
+    elif [ "$CUR_SEQ" -gt "$LAST_SEQ" ]; then
+        # Segmente ruecken vor -> beim Publikum kommt Live-Bild an.
+        FRESH_STATE="FRESH"
+        echo "$CUR_SEQ" > "$SEG_FILE"
+    elif [ "$CUR_SEQ" -lt "$LAST_SEQ" ]; then
+        # Kleinere Nummer als letzte Messung = neues Event / neue
+        # Ingest-Session (z.B. Studio-Recreate wie am 09.12.). Alte
+        # Baseline ist Muell -> neu setzen, KEIN Strike.
+        FRESH_STATE="RESET"
+        echo "$(date '+%F %T') WATCH: Segment-Seq zurueckgesetzt (${LAST_SEQ} -> ${CUR_SEQ}) - Event vermutlich neu angelegt" >> "$LOGFILE"
+        echo "$CUR_SEQ" > "$SEG_FILE"
+    else
+        # Gleiche Nummer wie letzter Zyklus: Manifest EINGEFROREN.
+        # Baseline NICHT ueberschreiben, damit der Zustand als STALE
+        # erhalten bleibt, bis sich was bewegt oder der Reviver neu startet.
+        FRESH_STATE="STALE"
+    fi
+else
+    # Playlist nicht aufloesbar (Event beendet/geloescht, geplantes
+    # Event noch nicht gestartet, yt/curl-Panne). Kein Strike hier:
+    # Bei totalem Event meldet SENSOR 2 zurecht rote Struktur; wir
+    # wollen bewusst KEINE Strikes auf "Event noch gar nicht live".
+    FRESH_STATE="NA"
+    # Vorsichtshalber Baseline verwerfen, damit nach einem Event-
+    # Wechsel keine alte Nummer als STALE-Falle liegen bleibt.
+    rm -f "$SEG_FILE" 2>/dev/null
+fi
+
+
 # ==================== LOGGING ====================
-# Format: TIMESTAMP | pid | rss | load | capture | sent | repeat% | usb_reset | status | ff | stat | age | wchan
+# Format: TIMESTAMP | pid | rss | load | capture | sent | repeat% | usb_reset | status | fresh | ff | stat | age | wchan
+# fresh   = Sensor-3-Zustand: FRESH / STALE / BASE / RESET / NA
 # Alle FPS-Felder als %s, weil sie "NA" sein koennen (printf %.1f wuerde daran scheitern).
 TIMESTAMP=$(date '+%F %T')
-printf "%s | pid=%s | rss=%s | load=%s | capture=%s | sent=%s | repeat=%s%% | usb_reset=%s | status=%s | ff=%s | stat=%s | age=%s | wchan=%s\n" \
+printf "%s | pid=%s | rss=%s | load=%s | capture=%s | sent=%s | repeat=%s%% | usb_reset=%s | status=%s | fresh=%s | ff=%s | stat=%s | age=%s | wchan=%s\n" \
     "$TIMESTAMP" "$PID" "$RSS" "$LOAD" "$CAPTURE_FPS" "$SENT_FPS" "$REPEAT_PCT" "$USB_RESETS" "$PROC_STATUS" \
+    "$FRESH_STATE" \
     "$FF_COUNT" "$FF_STAT" "$FF_AGE" "$FF_WCHAN" \
     >> "$LOGFILE"
 
@@ -152,6 +243,14 @@ fi
 case "$FF_STAT" in
     *D*) echo "$(date '+%F %T') ALERT: ffmpeg im D-State (stat=${FF_STAT} wchan=${FF_WCHAN}) - SIGKILL wirkungslos, nur Diagnose" >> "$LOGFILE" ;;
 esac
+
+# SEGMENT-FRISCHE STALE (NEU 2026-12-09) -> HLS eingefroren, der
+# Zuschauer sieht Schwarzbild, obwohl Sender evtl. "gesund" sendet.
+# Strike-Verarbeitung unten im Sensoren-Teil, hier nur das Alert-Logging,
+# damit die Alarmchronologie im Log beisammen bleibt.
+if [ "$FRESH_STATE" = "STALE" ]; then
+    echo "$(date '+%F %T') ALERT: Segment-Frische STALE - HLS-Manifest eingefroren bei sq=${CUR_SEQ} (Send-to-nothing?)" >> "$LOGFILE"
+fi
 
 
 # Prozess weg -> zwischen den Cron-Zyklen gecrasht
@@ -174,13 +273,12 @@ if [ "$CAPTURE_FPS" != "NA" ]; then
     fi
 fi
 
-
 # ================================================================
 # ZOMBIE-WAECHTER: Mehr als ein YouTube-FFmpeg bedeutet, dass eine
 # alte/haengende Session den Stream-Key festhaelt. YouTube nimmt nur
 # EINE Session -> toete alle ausser dem JUENGSTEN ffmpeg-Prozess.
 # NEU 2026-12-04: loggt jetzt auch Alter, State und WCHAN der Zombies
-# (Forensik: D-State-Zombies ueberleben das kill -9 - das wollen wir
+# (Forensik: D-state-Zombies ueberleben das kill -9 - das wollen wir
 # im Log SEHEN, nicht nur ahnen).
 # ================================================================
 if [ "$FF_COUNT" -ge 2 ]; then
@@ -228,10 +326,12 @@ fi
 # SENSOR 2 - YT-EMPFANGSSENSOR (Playback-Seite, unveraendert):
 # Lief yt-dlp den Event-Titel zurueck, lebt das Event. Kein
 # Publish-Konflikt, wir schauen nur zu.
+# LEHRE VOM 08.12.: "titelaufloesbar" heisst NICHT "Live-Bild kommt
+# an" - genau diesen blinden Fleck schliesst jetzt SENSOR 3 oben.
+# LIVE_URL/YTDLP kommen jetzt aus dem zentralen Variablenblock oben.
 # ================================================================
 PLAYBACK_OK=0
-LIVE_URL="https://www.youtube.com/@krumelmonster3781/live"
-TITLE=$(/var/www/html/webcam/venv/bin/yt-dlp -e --no-warnings "$LIVE_URL" 2>/dev/null | head -1)
+TITLE=$("$YTDLP" -e --no-warnings "$LIVE_URL" 2>/dev/null | head -1)
 if [ -n "$TITLE" ]; then
     PLAYBACK_OK=1
 fi
@@ -261,10 +361,13 @@ fi
 # STRIKE-ZAEHLER & REVIVER
 # Ein Strike pro 5-Min-Zyklus, wenn einer der Sensoren rot ist.
 # Nach 3 Strikes in Serie (~15 Min sicherer Tot) -> Revive-Restart.
-# Zaehler wird genullt, sobald beide Sensoren gruen sind.
+# Zaehler wird genullt, sobald alle Sensoren gruen sind.
 # /var/run liegt im tmpfs -> naechtlicher Reboot setzt sauber auf 0.
-# NEU: Bei aktivem Wait-Mode (Sensor 0) KEINE Strike-Erhoehung -
-# youtube.py kuemmert sich selbst, extern nur beobachten.
+# NEU 2026-12-09: SENSOR 3 (Segment-Frische STALE) zaehlt ebenfalls
+# als Strike - das ist der Fall, den die Sensoren 1+2 gestern 7,75 h
+# lang uebersehen haben.
+# NEU 2026-12-05: Bei aktivem Wait-Mode (Sensor 0) KEINE Strike-
+# Erhoehung - youtube.py kuemmert sich selbst, extern nur beobachten.
 # ================================================================
 STRIKES=0
 
@@ -277,6 +380,15 @@ fi
 
 if [ "$PLAYBACK_OK" -eq 0 ]; then
     echo "$(date '+%F %T') ALERT: YT-Event nicht aufloesbar - Event tot oder Netz weg (Strike)" >> "$LOGFILE"
+    STRIKES=1
+fi
+
+# SEGMENT-FRISCHE STALE -> Send-to-nothing (NEU 2026-12-09):
+# Sender mag gesund sein, Publikum sieht aber nichts mehr. Genau
+# das gestrige 13:00-Szenario - hier haette der Reviver um ~13:15
+# gerettet statt erst um 20:44/21:00 (per Broken pipe/manuell).
+if [ "$FRESH_STATE" = "STALE" ]; then
+    echo "$(date '+%F %T') ALERT: Segment-Frische STALE (sq=${CUR_SEQ} unbewegt seit letztem Zyklus) - Strike" >> "$LOGFILE"
     STRIKES=1
 fi
 
@@ -328,13 +440,17 @@ else
         # Zombie-ffmpeg abschiessen, die den Stream-Key festhalten koennten
         pkill -9 -f "ffmpeg.*rtmps.*youtube" 2>/dev/null
         rm -f "$CNT_FILE"
+        # Segment-Baseline verwerfen: nach dem Neustart ist die erste
+        # Frische-Messung wieder BASE (Schonfrist), kein Fake-STALE.
+        rm -f "$SEG_FILE"
         systemctl start "$SERVICE"
-        echo "$(date '+%F %T') REVIVER: $SERVICE neu gestartet, Zaehler genullt." >> "$LOGFILE"
+        echo "$(date '+%F %T') REVIVER: $SERVICE neu gestartet, Zaehler genullt, Segment-Baseline zurueckgesetzt." >> "$LOGFILE"
     elif [ "$CNT" -ge 3 ] && [ "$ACTIVE" != "active" ]; then
         # Dienst haengt im Stopp/dead -> Zombies weg, dann frisch starten
         echo "$(date '+%F %T') REVIVER: 3 Strikes und Dienst '$ACTIVE' -> Neustart erzwungen" >> "$LOGFILE"
         pkill -9 -f "ffmpeg.*rtmps.*youtube" 2>/dev/null
         rm -f "$CNT_FILE"
+        rm -f "$SEG_FILE"
         systemctl start "$SERVICE"
     else
         echo "$(date '+%F %T') REVIVER: Strike $CNT/3 registriert (Uptime ${UPTIME_SEC}s)" >> "$LOGFILE"
