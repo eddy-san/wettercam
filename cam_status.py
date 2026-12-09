@@ -11,6 +11,8 @@ Laeuft auf der Stream-Kiste, liest alle lokalen Sensoren:
   - Wait-Mode (youtube.py wartet intern auf Ingest?)
   - Perf: capture/sent fps, repeat%, Load, RSS
   - Letzte Events aus /var/log/wettercam_watch.log (ALERT/REVIVER/WATCH)
+  - NEU: YT-Empfangssensor, Ingest-Leg-Alerts, Reviver-Strikes,
+    USB-Resets, Watchdog-Heartbeat (siehe UPDATE 2026-12-09)
 
 FIX 2026-12-05 R1 (nach erster Feuerprobe als User noname):
   1) PGREP-SELBSTTREFFER: Der Aufruf lief ueber eine Shell
@@ -48,6 +50,32 @@ FIX 2026-12-05 R2 (nach zweiter Feuerprobe, DSL-Drill):
      Logzeile abgefangen statt den Cron-Lauf als Traceback zu killten.
      Die lokale Statusdatei bleibt in jedem Fall geschrieben.
 
+UPDATE 2026-12-09 (Anpassung an den NEUEN Watchdog / Reviver):
+  7) EVENT-SCHLUESSEL: Um die neuen Watchdog-Meldungen erweitert
+     ("Ingest-Leg tot", "YT-Event nicht aufloesbar",
+     "capture ... fps < 15", "REVIVER: Strike x/y") - Reviver- und
+     Sensor-Zeilen werden in der Ereignisliste rot eingefaerbt.
+  8) NEUE SENSOREN aus dem Watch-Log (Analysefenster: letzte
+     4000 Zeilen):
+     - YT-Empfangssensor: Alter des letzten "YT-Event nicht
+       aufloesbar"-Alerts. Da das Watch-Log KEINE explizite
+       Recovery-Zeile schreibt, entscheidet die Aktualitaet:
+       < 10 min = ROT, 10-15 min = GELB, aelter/keiner = GRUEN.
+     - Ingest-Leg: Alter des letzten "Ingest-Leg tot"-Alerts,
+       als Kreuzcheck zur eigenen ss-Pruefung (Watchdog-Meinung
+       vs. direkt gemessene Realitaet).
+     - Reviver: Anzahl der Strikes der letzten 24 h.
+     - USB/Cam: usb_reset-Zaehler aus der letzten Metric-Zeile.
+     - Watchdog-Heartbeat: Alter der letzten Metric-Zeile -
+       laeuft der Watchdog selbst noch?
+  9) AMPEL 'Stream gesamt' IST JETZT VIEWERZENTRISCH: Ein frischer
+     YT-Event-Alert stuft die Gesamtlampe ab, auch wenn Pipeline und
+     Ingest intern gruen sind - die Seite kann nicht mehr gruen
+     zeigen, waehrend fuer die Zuschauer nichts ankommt (Szenario
+     vom 09.12., Alerts 12:20-13:35 bei intern intakter Kette).
+ 10) Ereignisliste: bis zu 8 Events statt 6 (bei laengeren
+     Alert-Phasen sonst nur ein Ausschnitt sichtbar).
+
 SFTP-Konfiguration liegt in /var/www/html/webcam/.env:
   WP_SFTP_HOST=..., WP_SFTP_PORT=22, WP_SFTP_USER=...,
   WP_SFTP_PASS=... (ODER WP_SFTP_KEY=/pfad/zum/key),
@@ -60,7 +88,7 @@ import os
 import re
 import subprocess
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -71,6 +99,16 @@ LOGFILE = Path("/var/log/wettercam_watch.log")
 MTX_HLS_URL = "http://127.0.0.1:8888/wettercam/index.m3u8"
 LOCAL_OUT = BASE_DIR / "static" / "camstatus.html"
 REFRESH_SECONDS = 120
+
+# ---- Vokabular des NEUEN Watchdogs (Update 2026-12-09) ----
+LOG_LINES_WINDOW = 4000          # ~5-7 Tage Metric-Zeilen, genug fuer 24 h Analyse
+EVENT_KEYS = ("ALERT", "REVIVER", "WATCH:", "Zombie",
+              "Ingest-Leg", "YT-Event", "fps < 15")
+KW_YT_EVENT = "YT-Event nicht aufloesbar"
+KW_INGEST_LEG = "Ingest-Leg tot"
+KW_CAPTURE_LOW = "fps < 15"
+ALERT_FRESH_MIN = 10.0           # juenger als das = aktuell/kritisch
+ALERT_STALE_MIN = 15.0           # aelter als das = vermutlich verheilt
 
 # --------------------------- .env laden ---------------------------
 
@@ -107,6 +145,13 @@ def sh_lines(cmd: str, limit: int = 200):
     if not out:
         return []
     return out.splitlines()[-limit:]
+
+def parse_ts(line: str):
+    """Zeitstempel am Zeilenanfang 'YYYY-MM-DD HH:MM:SS' -> datetime | None."""
+    try:
+        return datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
 
 # --------------------------- Sensoren ---------------------------
 
@@ -177,9 +222,7 @@ def collect():
         s["mtx_ok"] = False
 
     # 6. Wait-Mode: wartet youtube.py intern auf den Ingest?
-    #    R2-Fix 4: Vorher reichte JEDER Marker in den letzten 10 Min
-    #    -> Seite blieb nach der Wiederanbindung bis zu 10 Min gelb.
-    #    Neu: Der LETZTE relevante Marker entscheidet. Kommt nach dem
+    #    R2-Fix 4: Der LETZTE relevante Marker entscheidet. Kommt nach dem
     #    "nicht erreichbar" ein "wieder erreichbar" (loggt wait_for_ingest()
     #    beim Durchkommen), ist das Warten beendet.
     jrn = sh_lines(f"journalctl -u {SERVICE} --since '-10 min' --no-pager",
@@ -206,27 +249,70 @@ def collect():
             }
 
     # 8. Neustart-Zaehler aus dem Journal (letzte 24 h)
-    #    R2-Fix 5: "grep -c 'Neustart #'" traf auch die 30-s-Wartezeilen,
-    #    deren Grund-Spiegelung "Neustart #N: ..." enthaelt -> 17 statt 2.
-    #    Neu: Filter in Python, nur echte Restart-Entscheidungszeilen
+    #    R2-Fix 5: nur echte Restart-Entscheidungszeilen
     #    ("[Stream] Neustart #") zaehlen.
     jr_all = sh_lines(f"journalctl -u {SERVICE} --since '-24 h' --no-pager",
                       limit=100000)
     s["restarts_24h"] = sum(1 for l in jr_all if "[Stream] Neustart #" in l)
 
-    # 9. Letzte Events aus dem Watch-Log (ALERT / REVIVER / WATCH)
-    events = []
+    # 9. Watch-Log-Analyse fuer den NEUEN Watchdog (Update 2026-12-09):
+    #    - Events (letzte 8 Zeilen mit EVENT_KEYS, juengste zuerst)
+    #    - Alter des letzten YT-Event-/Ingest-Leg-/Capture-Low-Alerts
+    #      (Watch-Log schreibt KEINE Recovery-Zeile -> Aktualitaet zaehlt)
+    #    - Reviver-Strikes der letzten 24 h
+    #    - usb_reset + Heartbeat aus der letzten Metric-Zeile
+    now = datetime.now()
+    s["events"] = []
+    s["yt_alert_age_min"] = None
+    s["ingestleg_alert_age_min"] = None
+    s["caplow_alert_age_min"] = None
+    s["reviver_24h"] = 0
+    s["reviver_last"] = None
+    s["usb_reset"] = None
+    s["watch_age_min"] = None
     if LOGFILE.exists():
         try:
-            lines = LOGFILE.read_text(errors="replace").splitlines()
+            lines = LOGFILE.read_text(errors="replace") \
+                              .splitlines()[-LOG_LINES_WINDOW:]
+            rev_24h = []
             for l in reversed(lines):
-                if any(k in l for k in ("ALERT", "REVIVER", "WATCH:", "Zombie")):
-                    events.append(l.strip())
-                if len(events) >= 6:
-                    break
+                l = l.strip()
+                if not l:
+                    continue
+                if any(k in l for k in EVENT_KEYS):
+                    if len(s["events"]) < 8:
+                        s["events"].append(l)
+                ts = parse_ts(l)
+                if ts is None:
+                    continue
+                age = (now - ts).total_seconds() / 60.0
+                if age < 0:
+                    age = 0.0
+                if (KW_YT_EVENT in l and s["yt_alert_age_min"] is None):
+                    s["yt_alert_age_min"] = age
+                if (KW_INGEST_LEG in l and s["ingestleg_alert_age_min"] is None):
+                    s["ingestleg_alert_age_min"] = age
+                if (KW_CAPTURE_LOW in l and s["caplow_alert_age_min"] is None):
+                    s["caplow_alert_age_min"] = age
+                if ("REVIVER:" in l and "| status=" not in l):
+                    rev_24h.append(l)
+                if ("| status=" in l and s["watch_age_min"] is None):
+                    s["watch_age_min"] = age
+                    m = re.search(r"usb_reset=(\d+)", l)
+                    if m:
+                        s["usb_reset"] = int(m.group(1))
+            # Reviver nur innerhalb 24 h zaehlen (vorwaerts fuer
+            # "letzter Strike" = juengste Meldung)
+            rev_24h_filtered = []
+            for l in reversed(rev_24h):          # aelteste zuerst
+                ts = parse_ts(l)
+                if ts and (now - ts) <= timedelta(hours=24):
+                    rev_24h_filtered.append(l)
+            s["reviver_24h"] = len(rev_24h_filtered)
+            if rev_24h_filtered:
+                s["reviver_last"] = rev_24h_filtered[-1]
         except Exception:
             pass
-    s["events"] = events
 
     return s
 
@@ -239,17 +325,36 @@ def classify(s):
     def add(title, state, detail):
         rows.append((title, state, detail))
 
-    # --- Stream gesamt ---
+    def fmt_age(mins):
+        if mins is None:
+            return "kein Alert"
+        if mins < 60:
+            return f"vor {mins:.0f} min"
+        return f"vor {mins / 60:.1f} h"
+
+    yt_fresh = (s["yt_alert_age_min"] is not None
+                and s["yt_alert_age_min"] <= ALERT_FRESH_MIN)
+    leg_fresh = (s["ingestleg_alert_age_min"] is not None
+                 and s["ingestleg_alert_age_min"] <= ALERT_FRESH_MIN)
+
+    # --- Stream gesamt (Update 9: viewerzentrisch) ---
     overall = "crit"
     if s["service"] == "active" and s["ff_count"] == 1 and s["ingest_ok"]:
         overall = "ok"
         if s["wait_mode"]:
             overall = "warn"
+        if yt_fresh:
+            # Pipeline intern gruen, aber Empfangssensor meldet: fuer die
+            # Zuschauer kommt (noch) nichts an -> mind. Gelb.
+            overall = "warn"
     elif s["service"] == "active":
         overall = "warn"
+    if leg_fresh and not s["ingest_ok"] and overall != "crit":
+        overall = "crit"
     add("Stream gesamt", overall,
-        "Alle Legs stehen, Ingest verbunden" if overall == "ok"
+        "Alle Legs stehen, Ingest verbunden, Event auflösbar" if overall == "ok"
         else "Intern gemanagt - wartet auf Netz/Ingest" if s["wait_mode"]
+        else "Empfangssensor meldet Problem (Details unten)" if yt_fresh
         else "Eingeschraenkt oder tot - Details siehe unten")
 
     # --- Service ---
@@ -279,7 +384,7 @@ def classify(s):
             f"{s['ff_count']}x ffmpeg" + (" | D-STATE!" if s["d_state"] else "")
             + " | Zombie-Waechter prueft")
 
-    # --- Ingest ---
+    # --- Ingest (eigene Direktmessung) ---
     if s["ingest_ok"]:
         add("YouTube-Ingest (443)", "ok",
             "Verbindung zu a.rtmps.youtube.com steht")
@@ -293,6 +398,47 @@ def classify(s):
         add("YouTube-Ingest (443)", "warn",
             "Status nicht verifizierbar (ss -p ohne Rechte) - "
             "als root oder Script-Eigentuemer des ffmpeg ausfuehren")
+
+    # --- Ingest-Leg aus Watchdog-Sicht (NEU: Kreuzcheck) ---
+    leg_age = s["ingestleg_alert_age_min"]
+    if leg_fresh:
+        if s["ingest_ok"]:
+            add("Ingest-Leg (Watchdog)", "warn",
+                f"Letzter Alert {fmt_age(leg_age)}, eigene Pruefung sieht "
+                f"Verbindung - transient oder gerade geheilt")
+        else:
+            add("Ingest-Leg (Watchdog)", "crit",
+                f"Watchdog meldet toten Ingest-Leg {fmt_age(leg_age)} "
+                f"- stimmt mit eigener Pruefung ueberein")
+    else:
+        add("Ingest-Leg (Watchdog)", "ok",
+            f"Kein aktueller Alert ({fmt_age(leg_age)})" if leg_age is not None
+            else "Kein Alert im Logfenster")
+
+    # --- YT-Event / Empfangssensor (NEU) ---
+    yt_age = s["yt_alert_age_min"]
+    if yt_age is None or yt_age > ALERT_STALE_MIN:
+        add("YouTube-Event (Empfang)", "ok",
+            "Event auflösbar - kein aktueller Alarm des Empfangssensors")
+    elif yt_fresh:
+        add("YouTube-Event (Empfang)", "crit",
+            f"Event seit {fmt_age(yt_age)} nicht auflösbar - Zuschauer "
+            f"sehen ggf. nichts (Publish-Klick oder neuer Stream nötig)")
+    else:
+        add("YouTube-Event (Empfang)", "warn",
+            f"Letzter Alert {fmt_age(yt_age)} - moeglicherweise noch "
+            f"nicht vollstaendig verheilt")
+
+    # --- Reviver-Strikes (NEU) ---
+    if s["reviver_24h"]:
+        st = "warn" if s["reviver_24h"] <= 3 else "crit"
+        last = s["reviver_last"] or "?"
+        add("Reviver-Strikes (24 h)", st,
+            f"{s['reviver_24h']} Strike(s) in den letzten 24 h | "
+            f"letzter: {last}")
+    else:
+        add("Reviver-Strikes (24 h)", "ok",
+            "Keine Strikes - Reviver musste nicht eingreifen")
 
     # --- mtx/HLS ---
     add("HLS lokal (MediaMTX)", "ok" if s["mtx_ok"] else "warn",
@@ -309,6 +455,10 @@ def classify(s):
         if p["repeat"] > 70 or p["capture"] < 10:
             state = "warn"
             detail += " | Kamera liefert wenige Frames"
+        cla = s["caplow_alert_age_min"]
+        if cla is not None and cla <= ALERT_FRESH_MIN:
+            state = "warn" if state == "ok" else state
+            detail += f" | Watchdog-Alert 'fps < 15' {fmt_age(cla)}"
         add("Bildqualitaet / Performance", state, detail)
     else:
         add("Bildqualitaet / Performance", "warn",
@@ -318,6 +468,26 @@ def classify(s):
     add("Interne Neustarts (24 h)",
         "ok" if s["restarts_24h"] <= 2 else "warn",
         f"{s['restarts_24h']} automatische ffmpeg-Neustarts in den letzten 24 h")
+
+    # --- USB / Kamera-Stabilitaet (NEU) ---
+    if s["usb_reset"] is not None:
+        add("USB / Kamera (Resets)", "ok" if s["usb_reset"] == 0 else "warn",
+            f"usb_reset={s['usb_reset']} laut letzter Watchdog-Messung")
+    else:
+        add("USB / Kamera (Resets)", "warn",
+            "Keine Metric-Zeile im Logfenster - Watchdog-Format pruefen")
+
+    # --- Watchdog-Heartbeat (NEU): lebt der Watchdog selbst? ---
+    wa = s["watch_age_min"]
+    if wa is None:
+        add("Watchdog-Heartbeat", "crit",
+            "Keine Metric-Zeile gefunden - laeuft der Watchdog/Cron?")
+    elif wa <= 10:
+        add("Watchdog-Heartbeat", "ok",
+            f"Letzte Messung {fmt_age(wa)} - Watchdog aktiv")
+    else:
+        add("Watchdog-Heartbeat", "crit",
+            f"Letzte Messung {fmt_age(wa)} - Watchdog schläft/tot!")
 
     return rows
 
@@ -370,6 +540,9 @@ h1 { font-size: 22px; font-weight: 600; margin-bottom: 2px; }
 .foot a { color: #7a7fb5; text-decoration: none; }
 """
 
+ALERT_CLASS_KEYS = ("ALERT", "Zombie", "REVIVER", "Ingest-Leg",
+                    "YT-Event", "fps < 15")
+
 def render(rows, events, stamp):
     cards = []
     for title, state, detail in rows:
@@ -388,7 +561,7 @@ def render(rows, events, stamp):
 
     ev_blocks = []
     for e in events:
-        cls = "alert" if ("ALERT" in e or "Zombie" in e or "REVIVER" in e) else "watch"
+        cls = "alert" if any(k in e for k in ALERT_CLASS_KEYS) else "watch"
         ev_blocks.append(f'<div class="ev {cls}">{html.escape(e)}</div>')
     ev_html = "\n".join(ev_blocks) if ev_blocks else \
         '<div class="ev">Keine besonderen Ereignisse - ruhiger Betrieb.</div>'
