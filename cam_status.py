@@ -76,6 +76,28 @@ UPDATE 2026-12-09 (Anpassung an den NEUEN Watchdog / Reviver):
  10) Ereignisliste: bis zu 8 Events statt 6 (bei laengeren
      Alert-Phasen sonst nur ein Ausschnitt sichtbar).
 
+UPDATE 2026-12-11 (Temperatur-Sensoren CPU + NVMe):
+ 11) HARDWARE-BEFUND: sensors-detect findet auf dem NiPoGi E1
+     (N97) KEINEN Super-I/O-Chip -> der EC-regelte Luefter gibt
+     kein Tacho-Signal (RPM) an Linux her. Fall C.
+     Stattdessen sind zwei Temperaturen sauber lesbar und dienen
+     als Luefter-Fruehwarnindikator (Lager/Staub = langsamer
+     Temp-Anstieg bei gleichem Load):
+       - CPU (coretemp, "Package id 0"): <80 GRUEN, 80-90 GELB,
+         >90 ROT (Tjunction 105 C, N97 ist fuer 24/7 designed)
+       - NVMe (Composite): <70 GRUEN, 70-80 GELB, >80 ROT
+ 12) HWMON-SUCHE UEBER DEN NAMEN, NICHT UEBER DIE NUMMER:
+     /sys/class/hwmon/hwmonN-Indizes wandern bei Kernel-Updates.
+     Wir scannen alle hwmon-Dirs auf name=="coretemp" (Label
+     "Package id 0", Fallback: erste temp*_input) und
+     name=="nvme" (Label "Composite", Fallback: erste temp*_input).
+     Milligrad -> Celsius. Fehlt ein Sensor (Pfad weg, Modul
+     nicht geladen) -> ehrliche GELB-Zeile "Sensor nicht lesbar",
+     NIEMALS falsch-rot (gleiche Graceful-Philosophie wie
+     'ss -p ohne Rechte').
+ 13) Kein lm-sensors-Subprozess noetig: direktes /sys-Lesen als
+     root (Cron) oder noname (hwmon ist world-readable).
+
 SFTP-Konfiguration liegt in /var/www/html/webcam/.env:
   WP_SFTP_HOST=..., WP_SFTP_PORT=22, WP_SFTP_USER=...,
   WP_SFTP_PASS=... (ODER WP_SFTP_KEY=/pfad/zum/key),
@@ -99,6 +121,12 @@ LOGFILE = Path("/var/log/wettercam_watch.log")
 MTX_HLS_URL = "http://127.0.0.1:8888/wettercam/index.m3u8"
 LOCAL_OUT = BASE_DIR / "static" / "camstatus.html"
 REFRESH_SECONDS = 120
+
+# ---- Temperatur-Schwellen (UPDATE 2026-12-11) ----
+CPU_WARN_C = 80.0    # GELB ab hier
+CPU_CRIT_C = 90.0    # ROT ab hier (Tjunction 105)
+NVME_WARN_C = 70.0
+NVME_CRIT_C = 80.0
 
 # ---- Vokabular des NEUEN Watchdogs (Update 2026-12-09) ----
 LOG_LINES_WINDOW = 4000          # ~5-7 Tage Metric-Zeilen, genug fuer 24 h Analyse
@@ -152,6 +180,65 @@ def parse_ts(line: str):
         return datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
+
+# --------------------------- Temperatur-Sensoren ---------------------------
+# (UPDATE 2026-12-11) Suche ueber hwmon-NAME, nicht ueber die Nummer -
+# die Indizes wandern bei Kernel-Updates. Milligrad -> Celsius.
+
+def _read_int(path: Path):
+    try:
+        v = int(path.read_text().strip())
+        return v
+    except (OSError, ValueError):
+        return None
+
+def _hwmon_temp(chip_name: str, preferred_label: str):
+    """
+    Liest die Temperatur eines hwmon-Chips.
+    Bevorzugt das temp*-Input mit passendem Label (z.B. 'Package id 0'
+    bei coretemp, 'Composite' bei nvme), sonst die erste temp*_input.
+    Rueckgabe: float Celsius oder None (Sensor nicht lesbar).
+    """
+    hw_root = Path("/sys/class/hwmon")
+    if not hw_root.is_dir():
+        return None
+    candidates = []       # (priority, value_millideg)
+    fallback = None
+    for d in sorted(hw_root.iterdir()):
+        try:
+            if d.name == "device":
+                continue
+            name_f = d / "name"
+            if not name_f.is_file():
+                continue
+            if name_f.read_text(errors="replace").strip() != chip_name:
+                continue
+        except OSError:
+            continue
+        for tf in sorted(d.glob("temp*_input")):
+            val = _read_int(tf)
+            if val is None or val <= -40000:   # unplausibel (< -40 C)
+                continue
+            label = ""
+            lf = tf.with_name(tf.name.replace("_input", "_label"))
+            if lf.is_file():
+                label = lf.read_text(errors="replace").strip()
+            if label == preferred_label:
+                candidates.append((0, val))    # exakter Treffer gewinnt
+            else:
+                if fallback is None:
+                    fallback = val
+    if candidates:
+        return candidates[0][1] / 1000.0
+    if fallback is not None:
+        return fallback / 1000.0
+    return None
+
+def read_temps():
+    """CPU- (coretemp Package) und NVMe- (Composite) Temperatur in Celsius."""
+    cpu = _hwmon_temp("coretemp", "Package id 0")
+    nvme = _hwmon_temp("nvme", "Composite")
+    return cpu, nvme
 
 # --------------------------- Sensoren ---------------------------
 
@@ -254,6 +341,9 @@ def collect():
     jr_all = sh_lines(f"journalctl -u {SERVICE} --since '-24 h' --no-pager",
                       limit=100000)
     s["restarts_24h"] = sum(1 for l in jr_all if "[Stream] Neustart #" in l)
+
+    # 8b. Temperaturen (UPDATE 2026-12-11): CPU + NVMe ueber hwmon-Namen
+    s["cpu_temp_c"], s["nvme_temp_c"] = read_temps()
 
     # 9. Watch-Log-Analyse fuer den NEUEN Watchdog (Update 2026-12-09):
     #    - Events (letzte 8 Zeilen mit EVENT_KEYS, juengste zuerst)
@@ -488,6 +578,39 @@ def classify(s):
     else:
         add("Watchdog-Heartbeat", "crit",
             f"Letzte Messung {fmt_age(wa)} - Watchdog schläft/tot!")
+
+    # --- Temperatur CPU (UPDATE 2026-12-11) ---
+    # Luefter-Fruehwarnindikator: steigt die Temp bei gleichem Load
+    # langsam ueber Wochen, ist es Staub/Lager, nicht die Last.
+    cpu = s.get("cpu_temp_c")
+    if cpu is None:
+        add("CPU-Temperatur", "warn",
+            "Sensor nicht lesbar (coretemp fehlt im hwmon?)")
+    elif cpu >= CPU_CRIT_C:
+        add("CPU-Temperatur", "crit",
+            f"{cpu:.0f} °C - Throttling naht (Tjunction 105 °C), "
+            f"Luefter/Kuehlung pruefen!")
+    elif cpu >= CPU_WARN_C:
+        add("CPU-Temperatur", "warn",
+            f"{cpu:.0f} °C - warm fuer Dauerbetrieb, Trend beobachten")
+    else:
+        add("CPU-Temperatur", "ok",
+            f"{cpu:.0f} °C - entspannt (N97 24/7-tauglich)")
+
+    # --- Temperatur NVMe (UPDATE 2026-12-11) ---
+    nvme = s.get("nvme_temp_c")
+    if nvme is None:
+        add("SSD-Temperatur (NVMe)", "warn",
+            "Sensor nicht lesbar (nvme-hwmon fehlt?)")
+    elif nvme >= NVME_CRIT_C:
+        add("SSD-Temperatur (NVMe)", "crit",
+            f"{nvme:.0f} °C - zu heiss, drohender Throttle/Altersverschleiss")
+    elif nvme >= NVME_WARN_C:
+        add("SSD-Temperatur (NVMe)", "warn",
+            f"{nvme:.0f} °C - warm, airflow im Auge behalten")
+    else:
+        add("SSD-Temperatur (NVMe)", "ok",
+            f"{nvme:.0f} °C - komfortabel")
 
     return rows
 
